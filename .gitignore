@@ -446,3 +446,5 @@ scoresheets/
 # Rider / VS Code
 .idea/
 .vscode/
+
+Spikescore.txt
