@@ -1,8 +1,30 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// SpikeScore Lite is this app built with --dart-define=SPIKESCORE_LITE=true
+// (see app/LITE.md). Flutter hands the dart-defines to Gradle base64-encoded,
+// so read them here and give Lite its own app ID and name. Without the flag
+// the app is built exactly as before.
+// (In a Gradle script `java` means the java extension, so Base64 is imported
+// at the top rather than written as java.util.Base64.)
+fun readDartDefines(raw: String?): Map<String, String> {
+    if (raw.isNullOrEmpty()) return emptyMap()
+    val result = mutableMapOf<String, String>()
+    for (entry in raw.split(",")) {
+        if (entry.isEmpty()) continue
+        val define = String(Base64.getDecoder().decode(entry), Charsets.UTF_8)
+        val i = define.indexOf('=')
+        if (i > 0) result[define.substring(0, i)] = define.substring(i + 1)
+    }
+    return result
+}
+val isLite =
+    readDartDefines(project.findProperty("dart-defines") as String?)["SPIKESCORE_LITE"] == "true"
 
 android {
     namespace = "com.JustG.spikescore"
@@ -16,7 +38,8 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.JustG.spikescore"
+        applicationId = if (isLite) "com.JustG.spikescore.lite" else "com.JustG.spikescore"
+        manifestPlaceholders["appLabel"] = if (isLite) "SpikeScore Lite" else "spikescore"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

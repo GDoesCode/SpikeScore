@@ -1,22 +1,26 @@
-import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../edition.dart';
+import '../lite/match_summary_screen.dart';
 import '../match_engine.dart';
 import '../models.dart';
+import '../screen_orientation.dart';
 import '../scoresheet/scoresheet_publisher.dart';
 import 'notes_screen.dart';
+import 'referee_override.dart';
+import 'settings_screen.dart';
 import 'sign_off_screen.dart';
 
 enum _MenuAction {
   notes,
   signOff,
-  formatLocal,
-  formatNational,
+  override,
+  settings,
   endSet,
-  debugPublish,
+  publish,
   reset,
 }
 
@@ -39,14 +43,27 @@ class _MatchScreenState extends State<MatchScreen> {
   );
   static const _sheetColor = Color(0xFF222222);
 
+  /// True once the pre-match signing screen has been opened by itself, so it
+  /// isn't pushed again on every rebuild while it is waiting.
+  bool _preMatchShown = false;
+
+  void _openPreMatchSigning() {
+    if (!mounted) return;
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => const SignOffScreen(stage: SignOffStage.preMatch)));
+  }
+
+  void _openPostMatchSigning() {
+    if (!mounted) return;
+    Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => const SignOffScreen(stage: SignOffStage.postMatch)));
+  }
+
   @override
   void initState() {
     super.initState();
     // Force landscape mode
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
+    ScreenOrientation.set(ScreenOrientation.landscape);
 
     // Keep the screen awake during the match
     WakelockPlus.enable();
@@ -55,12 +72,7 @@ class _MatchScreenState extends State<MatchScreen> {
   @override
   void dispose() {
     // Restore orientation preferences
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.portraitDown,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
+    ScreenOrientation.set(ScreenOrientation.all);
 
     // Allow the screen to sleep again when leaving the match
     WakelockPlus.disable();
@@ -98,17 +110,17 @@ class _MatchScreenState extends State<MatchScreen> {
       case _MenuAction.signOff:
         Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SignOffScreen()));
         break;
-      case _MenuAction.formatLocal:
-        engine.setMatchMode(MatchMode.localLeague3Set);
+      case _MenuAction.override:
+        showRefereeOverride(context);
         break;
-      case _MenuAction.formatNational:
-        engine.setMatchMode(MatchMode.nationalLeague5Set);
+      case _MenuAction.settings:
+        Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SettingsScreen()));
         break;
       case _MenuAction.endSet:
         _showNewSetConfirmationModal(context);
         break;
-      case _MenuAction.debugPublish:
-        ScoresheetPublisher.publish(context, engine);
+      case _MenuAction.publish:
+        _publish(context, engine);
         break;
       case _MenuAction.reset:
         _showResetConfirmationModal(context);
@@ -116,15 +128,43 @@ class _MatchScreenState extends State<MatchScreen> {
     }
   }
 
+  /// The full version builds the official scoresheet; Lite shows its plain
+  /// match summary instead.
+  void _publish(BuildContext context, MatchEngine engine) {
+    if (engine.isLite) {
+      Navigator.of(context)
+          .push(MaterialPageRoute(builder: (_) => const MatchSummaryScreen()));
+    } else {
+      ScoresheetPublisher.publish(context, engine);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final engine = context.watch<MatchEngine>();
+
+    // Time-outs and subs only make sense once the coin toss is done: sides
+    // chosen and first serve picked (this repeats for the deciding set).
+    final setupDone = !engine.needsSides && !engine.needsFirstServe;
+
+    // Locked while the captains sign the team sheets, and once the finished
+    // match has been signed off (until a referee override unlocks it).
+    final locked = engine.awaitingPreMatchSignatures || engine.isSignedOff;
+    final canAct = setupDone && !locked;
+
+    // Straight after the first coin toss, bring up the pre-match signatures.
+    if (engine.awaitingPreMatchSignatures && !_preMatchShown) {
+      _preMatchShown = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openPreMatchSigning());
+    } else if (!engine.awaitingPreMatchSignatures) {
+      _preMatchShown = false;
+    }
 
     return Scaffold(
       backgroundColor: const Color(0xFF121212),
       appBar: AppBar(
         title: Text(
-          'SpikeScore — Set ${engine.currentSet} (${engine.matchMode == MatchMode.localLeague3Set ? "3-Set" : "5-Set"})',
+          '${Edition.appName(engine.isLite)} — Set ${engine.currentSet} (${engine.maxSets}-Set)',
           style: const TextStyle(fontWeight: FontWeight.bold),
         ),
         backgroundColor: const Color(0xFF1E1E1E),
@@ -142,24 +182,17 @@ class _MatchScreenState extends State<MatchScreen> {
             onSelected: (action) => _onMenu(action, engine),
             itemBuilder: (context) => [
               _menuItem(_MenuAction.notes, Icons.edit_note, 'Notes'),
-              _menuItem(_MenuAction.signOff, Icons.draw, 'Sign-off (captains, officials)'),
-              const PopupMenuDivider(),
-              _menuItem(
-                _MenuAction.formatLocal,
-                engine.matchMode == MatchMode.localLeague3Set
-                    ? Icons.check_box
-                    : Icons.check_box_outline_blank,
-                'Local league (3 sets, set 3 to 15)',
-                enabled: !engine.matchStarted,
-              ),
-              _menuItem(
-                _MenuAction.formatNational,
-                engine.matchMode == MatchMode.nationalLeague5Set
-                    ? Icons.check_box
-                    : Icons.check_box_outline_blank,
-                'National league (5 sets, set 5 to 15)',
-                enabled: !engine.matchStarted,
-              ),
+              if (!engine.isLite) ...[
+                _menuItem(
+                  _MenuAction.signOff,
+                  Icons.draw,
+                  engine.isMatchComplete ? 'Sign the scoresheet' : 'Team sheet signatures',
+                ),
+                _menuItem(_MenuAction.override, Icons.gavel, 'Referee override'),
+                _menuItem(_MenuAction.publish, Icons.picture_as_pdf, 'Publish scoresheet (PDF)'),
+              ] else
+                _menuItem(_MenuAction.publish, Icons.bar_chart, 'Match summary'),
+              _menuItem(_MenuAction.settings, Icons.tune, 'Match settings'),
               const PopupMenuDivider(),
               _menuItem(
                 _MenuAction.endSet,
@@ -167,12 +200,6 @@ class _MatchScreenState extends State<MatchScreen> {
                 'End set',
                 enabled: engine.isSetComplete && !engine.isMatchComplete,
               ),
-              if (kDebugMode)
-                _menuItem(
-                  _MenuAction.debugPublish,
-                  Icons.picture_as_pdf,
-                  'Debug: publish scoresheet now',
-                ),
               const PopupMenuDivider(),
               _menuItem(_MenuAction.reset, Icons.refresh, 'Reset match', danger: true),
             ],
@@ -209,10 +236,55 @@ class _MatchScreenState extends State<MatchScreen> {
                     ],
                   ),
                 ),
-                if (engine.needsSides || engine.needsFirstServe) _buildSetupOverlay(engine),
+                if (engine.needsSides || engine.needsFirstServe)
+                  _buildSetupOverlay(engine)
+                else if (engine.awaitingPreMatchSignatures)
+                  _buildLockOverlay(
+                    'Waiting for the team sheet signatures',
+                    'Both captains sign to confirm the team sheets before the first rally.',
+                    'Open signatures',
+                    _openPreMatchSigning,
+                  )
+                else if (engine.isSignedOff)
+                  _buildLockOverlay(
+                    'Scoresheet signed',
+                    'Scoring and undo are locked. A referee override can unlock it.',
+                    'Signatures',
+                    _openPostMatchSigning,
+                  ),
               ],
             ),
           ),
+
+          // Set (or match) over and its pop-up closed: an obvious way back.
+          if (engine.isSetComplete && !engine.isSignedOff)
+            Container(
+              width: double.infinity,
+              color: Colors.green[900],
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      engine.isMatchComplete
+                          ? 'Match finished.'
+                          : 'Set ${engine.currentSet} finished '
+                              '${engine.scoreOf(engine.leftTeam)}:${engine.scoreOf(engine.rightTeam)}.',
+                      style: const TextStyle(color: Colors.white, fontSize: 15),
+                    ),
+                  ),
+                  ElevatedButton.icon(
+                    onPressed: engine.isMatchComplete
+                        ? _openPostMatchSigning
+                        : () => _showSetCompletionModal(context),
+                    icon: Icon(engine.isMatchComplete ? Icons.draw : Icons.flag),
+                    label: Text(engine.isMatchComplete
+                        ? 'Sign the scoresheet'
+                        : 'Next set'),
+                  ),
+                ],
+              ),
+            ),
 
           // Bottom action bar
           Container(
@@ -236,21 +308,25 @@ class _MatchScreenState extends State<MatchScreen> {
                   ),
                 ),
                 ElevatedButton.icon(
-                  onPressed: () => _showTimeoutModal(context),
+                  onPressed: canAct ? () => _showTimeoutModal(context) : null,
                   icon: const Icon(Icons.timer),
                   label: const Text('Timeout'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.orange[800],
                     foregroundColor: Colors.white,
+                    disabledBackgroundColor: Colors.grey[850],
+                    disabledForegroundColor: Colors.white24,
                   ),
                 ),
                 ElevatedButton.icon(
-                  onPressed: () => _showSubTeamModal(context),
+                  onPressed: canAct ? () => _showSubTeamModal(context) : null,
                   icon: const Icon(Icons.swap_horiz),
                   label: const Text('Sub'),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.blue[800],
                     foregroundColor: Colors.white,
+                    disabledBackgroundColor: Colors.grey[850],
+                    disabledForegroundColor: Colors.white24,
                   ),
                 ),
               ],
@@ -269,13 +345,21 @@ class _MatchScreenState extends State<MatchScreen> {
     final server = engine.serverIfWins(team);
 
     return GestureDetector(
-      onTap: engine.isSetComplete
+      onTap: engine.awaitingPreMatchSignatures || engine.isSignedOff
           ? null
-          : () {
+          : engine.isSetComplete
+              // Set over: tapping the scoreboard brings the pop-up back.
+              ? () => engine.isMatchComplete
+                  ? _openPostMatchSigning()
+                  : _showSetCompletionModal(context)
+              : () {
               HapticFeedback.mediumImpact();
               // The score updates immediately; saving happens in the background.
               engine.scorePoint(team);
-              if (engine.isSetComplete) {
+              if (engine.isMatchComplete) {
+                // The match is over: straight to the end-of-match signatures.
+                _openPostMatchSigning();
+              } else if (engine.isSetComplete) {
                 _showSetCompletionModal(context);
               }
             },
@@ -327,14 +411,14 @@ class _MatchScreenState extends State<MatchScreen> {
                     const Icon(Icons.timer, size: 16, color: Colors.white54),
                     const SizedBox(width: 6),
                     Text(
-                      'Timeouts: ${engine.timeOutsOf(team)}/2',
+                      'Timeouts: ${engine.timeOutsOf(team)}/${engine.rules.timeOutsPerSet}',
                       style: const TextStyle(color: Colors.white54, fontSize: 14),
                     ),
                   ],
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Subs: ${engine.subCountOf(team)}/6',
+                  'Subs: ${engine.subCountOf(team)}/${engine.rules.subsPerSet}',
                   style: const TextStyle(color: Colors.white54, fontSize: 14),
                 ),
                 const SizedBox(height: 10),
@@ -351,6 +435,57 @@ class _MatchScreenState extends State<MatchScreen> {
                   ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // --- LOCKED: waiting for signatures, or signed off (covers the scoreboard) ---
+  Widget _buildLockOverlay(
+    String title,
+    String message,
+    String buttonLabel,
+    VoidCallback onOpen,
+  ) {
+    return Positioned.fill(
+      child: Container(
+        color: Colors.black87,
+        padding: const EdgeInsets.all(16),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.lock, color: Colors.white54, size: 32),
+              const SizedBox(height: 8),
+              Text(title,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      color: Colors.white, fontSize: 22, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 6),
+              Text(message,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70, fontSize: 14)),
+              const SizedBox(height: 16),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  ElevatedButton.icon(
+                    onPressed: onOpen,
+                    icon: const Icon(Icons.draw),
+                    label: Text(buttonLabel),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => showRefereeOverride(context),
+                    icon: const Icon(Icons.gavel, size: 18),
+                    label: const Text('Referee override'),
+                    style: TextButton.styleFrom(foregroundColor: Colors.amberAccent),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
       ),
@@ -473,9 +608,11 @@ class _MatchScreenState extends State<MatchScreen> {
               ),
               const SizedBox(height: 4),
               TextButton.icon(
-                onPressed: () => ScoresheetPublisher.publish(modalContext, engine),
-                icon: const Icon(Icons.picture_as_pdf, size: 18),
-                label: Text(matchDone ? 'Publish final scoresheet (PDF)' : 'Publish scoresheet so far (PDF)'),
+                onPressed: () => _publish(modalContext, engine),
+                icon: Icon(engine.isLite ? Icons.bar_chart : Icons.picture_as_pdf, size: 18),
+                label: Text(engine.isLite
+                    ? 'Match summary'
+                    : (matchDone ? 'Publish final scoresheet (PDF)' : 'Publish scoresheet so far (PDF)')),
                 style: TextButton.styleFrom(foregroundColor: Colors.lightBlueAccent),
               ),
               const SizedBox(height: 12),
@@ -701,7 +838,7 @@ class _MatchScreenState extends State<MatchScreen> {
                           backgroundColor: team.accent,
                           padding: const EdgeInsets.symmetric(vertical: 14),
                         ),
-                        onPressed: engine.timeOutsOf(team) >= 2
+                        onPressed: engine.timeOutsOf(team) >= engine.rules.timeOutsPerSet
                             ? null
                             : () {
                                 HapticFeedback.mediumImpact();
@@ -709,7 +846,7 @@ class _MatchScreenState extends State<MatchScreen> {
                                 engine.takeTimeout(team);
                               },
                         child: Text(
-                          '${team.label} (${engine.timeOutsOf(team)}/2)',
+                          '${team.label} (${engine.timeOutsOf(team)}/${engine.rules.timeOutsPerSet})',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16,
@@ -776,7 +913,7 @@ class _MatchScreenState extends State<MatchScreen> {
                                 _showPlayerOffModal(context, team);
                               },
                         child: Text(
-                          '${team.label} (${engine.subCountOf(team)}/6)',
+                          '${team.label} (${engine.subCountOf(team)}/${engine.rules.subsPerSet})',
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16,
@@ -938,7 +1075,9 @@ class _MatchScreenState extends State<MatchScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                'Subbing off #${playerOff.number} (${playerOff.name}). Original starter #${lockedPlayerOn.number} (${lockedPlayerOn.name}) will automatically re-enter.',
+                playerOff.name.isEmpty && lockedPlayerOn.name.isEmpty
+                    ? 'Subbing off #${playerOff.number}. Original starter #${lockedPlayerOn.number} will automatically re-enter.'
+                    : 'Subbing off #${playerOff.number} (${playerOff.name}). Original starter #${lockedPlayerOn.number} (${lockedPlayerOn.name}) will automatically re-enter.',
                 style: const TextStyle(color: Colors.white70, fontSize: 13),
               ),
               const SizedBox(height: 12),

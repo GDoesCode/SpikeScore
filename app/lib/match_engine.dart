@@ -1,11 +1,16 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'demo_data.dart';
+import 'edition.dart';
+import 'match_rules.dart';
 import 'models.dart';
+import 'scoresheet/scoresheet_format.dart';
+import 'scoresheet/signature_slots.dart';
 
 enum MatchMode { localLeague3Set, nationalLeague5Set }
 
@@ -17,7 +22,11 @@ enum Team {
   String get label => this == Team.home ? 'Home' : 'Away';
 }
 
-enum EventType { sides, firstServe, point, timeout, sub, newSet }
+/// [scoreAdjust] is a referee override: [MatchEvent.team]'s score in the
+/// current set changes by [MatchEvent.delta] (for example to cancel points
+/// won with an illegal player). It is not a rally: nobody rotates and the
+/// serve stays where it is.
+enum EventType { sides, firstServe, point, timeout, sub, newSet, scoreAdjust }
 
 /// One thing that happened in the match. The event list is the single source
 /// of truth: everything else (score, sets, subs, lineups, who is serving) is
@@ -28,13 +37,32 @@ class MatchEvent {
   final int? playerOff;
   final int? playerOn;
 
-  const MatchEvent(this.type, {this.team, this.playerOff, this.playerOn});
+  /// When the event was recorded (the phone's local time). Null for events
+  /// saved by older versions of the app. The scoresheet uses it for the match
+  /// start and end times and the set durations.
+  final DateTime? at;
+
+  /// [EventType.scoreAdjust] only: points added (or taken away if negative).
+  final int? delta;
+
+  const MatchEvent(this.type,
+      {this.team, this.playerOff, this.playerOn, this.at, this.delta});
+
+  /// The same event, stamped with the time it was recorded.
+  MatchEvent stamped(DateTime time) => MatchEvent(type,
+      team: team,
+      playerOff: playerOff,
+      playerOn: playerOn,
+      at: time,
+      delta: delta);
 
   Map<String, dynamic> toJson() => {
         'type': type.name,
         if (team != null) 'team': team!.name,
         if (playerOff != null) 'off': playerOff,
         if (playerOn != null) 'on': playerOn,
+        if (at != null) 'at': at!.millisecondsSinceEpoch,
+        if (delta != null) 'delta': delta,
       };
 
   factory MatchEvent.fromJson(Map<String, dynamic> json) => MatchEvent(
@@ -44,6 +72,10 @@ class MatchEvent {
             : Team.values.byName(json['team'] as String),
         playerOff: json['off'] as int?,
         playerOn: json['on'] as int?,
+        at: json['at'] is int
+            ? DateTime.fromMillisecondsSinceEpoch(json['at'] as int)
+            : null,
+        delta: json['delta'] as int?,
       );
 }
 
@@ -220,11 +252,14 @@ class _Derived {
 class MatchEngine extends ChangeNotifier {
   static const _storageKey = 'spikescore_match_v4';
 
-  /// In the deciding set the teams change ends when a team reaches this score.
-  static const int changeSidesAt = 8;
+  /// Where the format and rules (the Settings screen) are kept. Separate from
+  /// the match so they survive a reset or a change of teams.
+  static const String _settingsKey = 'spikescore_settings_v1';
 
   SharedPreferences? _prefs;
   MatchMode _matchMode = MatchMode.localLeague3Set;
+  ScoresheetFormat _sheetFormat = ScoresheetFormat.bva;
+  MatchRules _rules = const MatchRules();
   final List<MatchEvent> _events = [];
   late _Derived _s;
 
@@ -237,6 +272,18 @@ class MatchEngine extends ChangeNotifier {
   static const double signaturePadAspect = 4.0;
 
   String _notes = '';
+
+  /// Set by a referee override when the match goes ahead without the
+  /// pre-match signatures (for example a captain who hasn't arrived yet).
+  bool _preMatchWaived = false;
+
+  /// Most valuable player of each team (jersey number), chosen at the end of
+  /// the match by the opposing captain, as the sheet says ("For Team A,
+  /// nominated by team B").
+  final Map<Team, int> _mvp = {};
+
+  /// Referee overrides, oldest first (see [overrides]).
+  final List<RefereeOverride> _overrides = [];
 
   late TeamSheet homeTeamSheet;
   late TeamSheet awayTeamSheet;
@@ -251,25 +298,46 @@ class MatchEngine extends ChangeNotifier {
   /// Coaches and other team officials for the sheet (from the demo data file).
   Map<Team, List<Official>> officials = {Team.home: [], Team.away: []};
 
+  /// Every team in the demo data file (empty if there isn't one), for the Team
+  /// sheets screen.
+  List<DemoTeam> teamLibrary = const [];
+
   /// Set when the demo data file exists but couldn't be used. The screen shows
   /// it so a typo in the file isn't silently ignored.
   String? demoDataError;
 
+  /// Where event times come from. Tests replace it with a fake clock.
+  final DateTime Function() _clock;
+
+  /// True in SpikeScore Lite (see [Edition]): teams are Home and Away with
+  /// shirt numbers only, nothing is signed and nothing locks.
+  final bool isLite;
+
   /// Pass [prefs] to load synchronously (tests, or if you await
   /// SharedPreferences.getInstance() in main). Without it the engine loads
   /// in the background and is usable immediately. [homeTeam] and [awayTeam]
-  /// replace the built-in teams (used by tests).
+  /// replace the built-in teams (used by tests). [clock] stamps each recorded
+  /// event (default: the phone's clock).
   MatchEngine({
     SharedPreferences? prefs,
     TeamSheet? homeTeam,
     TeamSheet? awayTeam,
-  }) {
+    DateTime Function()? clock,
+    bool? lite,
+  })  : _clock = clock ?? DateTime.now,
+        isLite = lite ?? Edition.lite {
     _prefs = prefs;
-    _initDefaultTeams();
+    if (isLite) {
+      _initLiteTeams();
+    } else {
+      _initDefaultTeams();
+    }
     if (homeTeam != null) homeTeamSheet = homeTeam;
     if (awayTeam != null) awayTeamSheet = awayTeam;
     _s = _replay();
     if (prefs != null) {
+      _restoreSettings(prefs);
+      _s = _replay();
       _restore(prefs);
     } else {
       _loadAsync();
@@ -314,6 +382,17 @@ class MatchEngine extends ChangeNotifier {
     );
   }
 
+  /// Lite: no names, just shirt numbers 1 to 14, and 1 to 6 start.
+  void _initLiteTeams() {
+    TeamSheet team(String name) => TeamSheet(
+          teamName: name,
+          roster: [for (var n = 1; n <= 14; n++) Player(number: n, name: '')],
+          startingLineup: const [1, 2, 3, 4, 5, 6],
+        );
+    homeTeamSheet = team('Home');
+    awayTeamSheet = team('Away');
+  }
+
   TeamSheet sheetOf(Team team) =>
       team == Team.home ? homeTeamSheet : awayTeamSheet;
 
@@ -330,8 +409,13 @@ class MatchEngine extends ChangeNotifier {
   Future<void> _loadAsync() async {
     final prefs = await SharedPreferences.getInstance();
     _prefs = prefs;
+    if (_events.isEmpty) {
+      _restoreSettings(prefs);
+      _s = _replay();
+    }
     // The teams must be in place before the saved match is replayed on them.
-    await _loadDemoData();
+    // Lite has no team data, so it never reads the demo file.
+    if (!isLite) await _loadDemoData();
     // If the scorer already tapped before loading finished, keep what they
     // did rather than overwriting it with older saved data.
     if (_events.isEmpty) {
@@ -357,6 +441,7 @@ class MatchEngine extends ChangeNotifier {
       homeTeamSheet = data.home.sheet;
       awayTeamSheet = data.away.sheet;
       matchInfo = data.info;
+      teamLibrary = data.teams;
       officials = {Team.home: data.home.officials, Team.away: data.away.officials};
       _s = _replay();
       demoDataError = null;
@@ -394,6 +479,10 @@ class MatchEngine extends ChangeNotifier {
     try {
       final data = jsonDecode(raw) as Map<String, dynamic>;
       _matchMode = MatchMode.values.byName(data['mode'] as String);
+      final savedRules = data['rules'];
+      if (savedRules is Map<String, dynamic>) {
+        _rules = MatchRules.fromJson(savedRules);
+      }
       final events = (data['events'] as List)
           .map((e) => MatchEvent.fromJson(e as Map<String, dynamic>))
           .toList();
@@ -409,10 +498,23 @@ class MatchEngine extends ChangeNotifier {
 
     _signatures.clear();
     _notes = '';
+    _preMatchWaived = false;
+    _mvp.clear();
+    _overrides.clear();
     try {
       final data = jsonDecode(raw) as Map<String, dynamic>;
       final savedNotes = data['notes'];
       if (savedNotes is String) _notes = savedNotes;
+      _preMatchWaived = data['preMatchWaived'] == true;
+      final overrides = data['overrides'];
+      if (overrides is List) {
+        _overrides.addAll(overrides
+            .map((o) => RefereeOverride.fromJson(o as Map<String, dynamic>)));
+      }
+      final mvp = data['mvp'];
+      if (mvp is Map<String, dynamic>) {
+        mvp.forEach((t, n) => _mvp[Team.values.byName(t)] = n as int);
+      }
       final saved = data['signatures'];
       if (saved is Map<String, dynamic>) {
         saved.forEach((id, strokes) {
@@ -435,10 +537,14 @@ class MatchEngine extends ChangeNotifier {
       _storageKey,
       jsonEncode({
         'mode': _matchMode.name,
+        'rules': _rules.toJson(),
         'teams': _teamsKey(),
         'events': _events.map((e) => e.toJson()).toList(),
         'signatures': _signatures,
         'notes': _notes,
+        'preMatchWaived': _preMatchWaived,
+        'mvp': {for (final e in _mvp.entries) e.key.name: e.value},
+        'overrides': [for (final o in _overrides) o.toJson()],
       }),
     );
   }
@@ -449,7 +555,7 @@ class MatchEngine extends ChangeNotifier {
   /// new score.
   Future<void> _record(MatchEvent event) async {
     final closedBefore = _closedRoundCount();
-    _events.add(event);
+    _events.add(event.at == null ? event.stamped(_clock()) : event);
     _s = _replay();
     _logClosedRounds(closedBefore);
     notifyListeners();
@@ -537,8 +643,8 @@ class MatchEngine extends ChangeNotifier {
             }
             if (s.currentSet == _maxSets &&
                 !s.changeDone &&
-                (s.teams[Team.home]!.score >= changeSidesAt ||
-                    s.teams[Team.away]!.score >= changeSidesAt)) {
+                (s.teams[Team.home]!.score >= _rules.changeEndsAt ||
+                    s.teams[Team.away]!.score >= _rules.changeEndsAt)) {
               // Deciding set: the teams change ends when a team reaches 8.
               s.changeDone = true;
               s.leftTeam = s.leftTeam.other;
@@ -583,6 +689,27 @@ class MatchEngine extends ChangeNotifier {
             t.pairSubCounts[on] = swaps;
 
             t.subCount++;
+            break;
+          }
+
+        case EventType.scoreAdjust:
+          {
+            if (team == null || e.delta == null) break;
+            final t = s.teams[team]!;
+            t.score = (t.score + e.delta!).clamp(0, 999).toInt();
+            final round = s.openRound;
+            if (round != null && round.team == team) {
+              round.endOwn = t.score < round.startOwn ? round.startOwn : t.score;
+            }
+            if (_isComplete(s)) {
+              final home = s.teams[Team.home]!.score;
+              final away = s.teams[Team.away]!.score;
+              s.openRound?.close(home + away);
+              s.openRound = null;
+            } else if (s.openRound == null && s.servingTeam != null) {
+              // The correction reopened a finished set: serving carries on.
+              _openRound(s, s.servingTeam!);
+            }
             break;
           }
 
@@ -639,13 +766,17 @@ class MatchEngine extends ChangeNotifier {
 
   int get _maxSets => _matchMode == MatchMode.localLeague3Set ? 3 : 5;
 
-  int _targetFor(int setNumber) => setNumber == _maxSets ? 15 : 25;
+  int _targetFor(int setNumber) =>
+      setNumber == _maxSets ? _rules.decidingSetPoints : _rules.pointsPerSet;
 
   bool _isComplete(_Derived s) {
     final home = s.teams[Team.home]!.score;
     final away = s.teams[Team.away]!.score;
     final target = _targetFor(s.currentSet);
-    return (home >= target || away >= target) && (home - away).abs() >= 2;
+    // Every set is won by 2, unless the rules say the first team to the
+    // target wins it.
+    return (home >= target || away >= target) &&
+        (home - away).abs() >= (_rules.winByTwo ? 2 : 1);
   }
 
   /// Starts a new service round for [team], who is about to serve.
@@ -671,12 +802,97 @@ class MatchEngine extends ChangeNotifier {
 
   /// Changes the match format. Ignored once the match has started, because it
   /// would change set targets and who has won.
+  /// Also ignored if the chosen scoresheet has no room for that many sets:
+  /// the paper sheet decides (see [setScoresheetFormat]).
   Future<void> setMatchMode(MatchMode mode) async {
     if (matchStarted) return;
+    if (!_sheetFormat.fits(_setsIn(mode))) return;
     _matchMode = mode;
     _s = _replay();
     notifyListeners();
+    await _saveSettings();
     await _save();
+  }
+
+  /// Which paper sheet the PDF is drawn on.
+  ScoresheetFormat get scoresheetFormat => _sheetFormat;
+
+  static int _setsIn(MatchMode mode) =>
+      mode == MatchMode.localLeague3Set ? 3 : 5;
+
+  static MatchMode _modeFor(int sets) =>
+      sets == 3 ? MatchMode.localLeague3Set : MatchMode.nationalLeague5Set;
+
+  /// True if [format] can be chosen now: before the match any sheet can
+  /// (it sets the number of sets to fit), during it only one with room for
+  /// the match being played.
+  bool canUseScoresheet(ScoresheetFormat format) =>
+      !matchStarted || format.fits(_maxSets);
+
+  /// Chooses the paper sheet. Each sheet only has room for certain match
+  /// lengths, so if it can't hold the current number of sets, the number of
+  /// sets changes to fit it. Once the match has started, only a sheet with
+  /// room for it can be chosen.
+  Future<void> setScoresheetFormat(ScoresheetFormat format) async {
+    if (format == _sheetFormat || !canUseScoresheet(format)) return;
+    _sheetFormat = format;
+    if (!format.fits(_maxSets)) {
+      _matchMode = _modeFor(format.setCounts.first);
+      _s = _replay();
+    }
+    notifyListeners();
+    await _saveSettings();
+    await _save();
+  }
+
+  /// The rules in force: points per set, deciding set, time-outs, subs.
+  MatchRules get rules => _rules;
+
+  /// Number of sets in the match (3 or 5, from the format).
+  int get maxSets => _maxSets;
+
+  /// Changes the rules. Ignored once the match has started, because it would
+  /// change who has won what.
+  Future<void> setRules(MatchRules rules) async {
+    if (matchStarted) return;
+    _rules = rules.clamped();
+    _s = _replay();
+    notifyListeners();
+    await _saveSettings();
+    await _save();
+  }
+
+  void _restoreSettings(SharedPreferences prefs) {
+    final raw = prefs.getString(_settingsKey);
+    if (raw == null) return;
+    try {
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final mode = data['mode'];
+      if (mode is String) _matchMode = MatchMode.values.byName(mode);
+      final rules = data['rules'];
+      if (rules is Map<String, dynamic>) _rules = MatchRules.fromJson(rules);
+      _sheetFormat = ScoresheetFormat.fromName(data['sheet']);
+      // Settings saved before the sheet decided the number of sets may not
+      // match. Keep the number of sets (a saved match depends on it) and
+      // pick a sheet that has room for it.
+      if (!_sheetFormat.fits(_maxSets)) {
+        _sheetFormat = ScoresheetFormat.firstFitting(_maxSets);
+      }
+    } catch (e) {
+      debugPrint('SpikeScore: could not restore settings: $e');
+    }
+  }
+
+  Future<void> _saveSettings() async {
+    final prefs = _prefs ??= await SharedPreferences.getInstance();
+    await prefs.setString(
+      _settingsKey,
+      jsonEncode({
+        'mode': _matchMode.name,
+        'rules': _rules.toJson(),
+        'sheet': _sheetFormat.name,
+      }),
+    );
   }
 
   bool get isDecidingSet => _s.currentSet == _maxSets;
@@ -721,7 +937,9 @@ class MatchEngine extends ChangeNotifier {
 
   List<String> get setHistory => List.unmodifiable(_s.setHistory);
 
-  bool get canUndo => _events.isNotEmpty;
+  /// False once the officials have started signing the finished match: a
+  /// referee override has to unlock it first.
+  bool get canUndo => _events.isNotEmpty && !isSignedOff;
 
   /// Everything that has happened so far, in order (read-only).
   List<MatchEvent> get events => List.unmodifiable(_events);
@@ -747,12 +965,14 @@ class MatchEngine extends ChangeNotifier {
     List<List<List<double>>> strokes,
   ) async {
     if (strokes.isEmpty) return;
+    if (isSignatureLocked(slotId)) return;
     _signatures[slotId] = strokes;
     notifyListeners();
     await _save();
   }
 
   Future<void> clearSignature(String slotId) async {
+    if (isSignatureLocked(slotId)) return;
     if (_signatures.remove(slotId) == null) return;
     notifyListeners();
     await _save();
@@ -835,12 +1055,13 @@ class MatchEngine extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   Future<void> scorePoint(Team team) async {
-    if (needsFirstServe || isSetComplete) return;
+    if (needsFirstServe || isSetComplete || isSignedOff) return;
     await _record(MatchEvent(EventType.point, team: team));
   }
 
   Future<bool> takeTimeout(Team team) async {
-    if (timeOutsOf(team) >= 2) return false;
+    if (isSignedOff) return false;
+    if (timeOutsOf(team) >= _rules.timeOutsPerSet) return false;
     await _record(MatchEvent(EventType.timeout, team: team));
     return true;
   }
@@ -851,7 +1072,7 @@ class MatchEngine extends ChangeNotifier {
   }
 
   Future<void> undo() async {
-    if (_events.isEmpty) return;
+    if (!canUndo) return;
     _events.removeLast();
     _s = _replay();
     notifyListeners();
@@ -862,16 +1083,272 @@ class MatchEngine extends ChangeNotifier {
     _events.clear();
     _signatures.clear();
     _notes = '';
+    _preMatchWaived = false;
+    _mvp.clear();
+    _overrides.clear();
     _s = _replay();
     notifyListeners();
     await _save();
   }
 
+  /// Replaces the current match with a finished example match, so someone
+  /// trying the app can see a whole game (and its summary) straight away.
+  /// The same match every time: rallies, a few time-outs and a substitution
+  /// for each team, starting about an hour and a quarter ago. Keeps the
+  /// settings.
+  Future<void> loadPracticeMatch({int seed = 13}) async {
+    final random = Random(seed);
+    final end = _clock();
+    var at = end.subtract(const Duration(minutes: 75));
+    final events = <MatchEvent>[];
+
+    void add(MatchEvent e, {int seconds = 0}) {
+      at = at.add(Duration(seconds: seconds));
+      events.add(e.stamped(at));
+      _events
+        ..clear()
+        ..addAll(events);
+      _s = _replay();
+    }
+
+    _signatures.clear();
+    _notes = '';
+    _preMatchWaived = false;
+    _mvp.clear();
+    _overrides.clear();
+    _events.clear();
+    _s = _replay();
+
+    add(const MatchEvent(EventType.sides, team: Team.home));
+    add(const MatchEvent(EventType.firstServe, team: Team.home), seconds: 30);
+    var subsDone = false;
+    // Plenty for any rules the settings allow; the loop stops at match end.
+    for (var guard = 0; guard < 2000 && !isMatchComplete; guard++) {
+      if (isSetComplete) {
+        add(const MatchEvent(EventType.newSet), seconds: 180);
+        if (needsSides) {
+          add(const MatchEvent(EventType.sides, team: Team.away), seconds: 30);
+        }
+        if (needsFirstServe) {
+          add(const MatchEvent(EventType.firstServe, team: Team.away), seconds: 20);
+        }
+        continue;
+      }
+      // A team three or more behind sometimes calls a time-out.
+      for (final team in Team.values) {
+        final behind = scoreOf(team.other) - scoreOf(team);
+        if (behind >= 3 && canTakeTimeoutIn(team) && random.nextInt(4) == 0) {
+          add(MatchEvent(EventType.timeout, team: team), seconds: 30);
+        }
+      }
+      // One change each in the middle of set 2.
+      if (!subsDone && currentSet == 2 && homeScore + awayScore >= 18) {
+        for (final team in Team.values) {
+          if (!canTakeSub(team)) continue;
+          final off = _ts(team).onCourt[2];
+          final bench = getEligibleBenchPlayers(team, off);
+          if (bench.isEmpty) continue;
+          add(MatchEvent(EventType.sub,
+                  team: team, playerOff: off, playerOn: bench.first.number),
+              seconds: 20);
+        }
+        subsDone = true;
+      }
+      // The home team is a little stronger, and the server wins a bit less
+      // often than the receiver, as in real play.
+      final server = servingTeam ?? Team.home;
+      final homeChance = 0.53 + (server == Team.home ? -0.06 : 0.06);
+      final winner = random.nextDouble() < homeChance ? Team.home : Team.away;
+      add(MatchEvent(EventType.point, team: winner), seconds: 22 + random.nextInt(25));
+    }
+
+    notifyListeners();
+    await _save();
+  }
+
+  bool canTakeTimeoutIn(Team team) => timeOutsOf(team) < _rules.timeOutsPerSet;
+
+  // ---------------------------------------------------------------------------
+  // Signing in two stages, and what it locks
+  // ---------------------------------------------------------------------------
+
+  /// True if the team sheet lists a coach (role C) for [team].
+  bool hasCoach(Team team) =>
+      (officials[team] ?? const []).any((o) => o.role.toUpperCase() == 'C');
+
+  /// Signed before the first rally, to confirm the team sheets: each captain,
+  /// and each coach if the team has one (the SIGNATURES box).
+  List<String> get preMatchSlots => [
+        for (final t in Team.values) ...[
+          SignatureSlots.captain(t),
+          if (hasCoach(t)) SignatureSlots.coach(t),
+        ],
+      ];
+
+  /// Signed once the match is over (the APPROVAL table).
+  static final List<String> postMatchSlots = [
+    SignatureSlots.ref1,
+    SignatureSlots.ref2,
+    SignatureSlots.scorer,
+    SignatureSlots.assistantScorer,
+    ...SignatureSlots.lineJudges,
+    SignatureSlots.approvalCaptain(Team.home),
+    SignatureSlots.approvalCaptain(Team.away),
+  ];
+
+  static bool isPostMatchSlot(String slotId) => postMatchSlots.contains(slotId);
+
+  /// The signatures play waits for: the two captains. Coaches aren't always
+  /// there at the start, so they can sign but play doesn't wait for them.
+  static final List<String> requiredPreMatchSlots = [
+    for (final t in Team.values) SignatureSlots.captain(t),
+  ];
+
+  bool get preMatchSigned =>
+      requiredPreMatchSlots.every(_signatures.containsKey);
+
+  /// True once a rally, time-out or substitution has been recorded.
+  bool get playHasStarted => _events.any((e) =>
+      e.type == EventType.point ||
+      e.type == EventType.timeout ||
+      e.type == EventType.sub);
+
+  /// True if a referee let the match start without the pre-match signatures.
+  bool get preMatchWaived => _preMatchWaived;
+
+  /// After the first coin toss (sides and first serve), play waits until the
+  /// two captains have signed to confirm the team sheets, or a
+  /// referee lets the match go ahead without them.
+  bool get awaitingPreMatchSignatures =>
+      !isLite &&
+      _s.currentSet == 1 &&
+      !needsSides &&
+      !needsFirstServe &&
+      !playHasStarted &&
+      !preMatchSigned &&
+      !_preMatchWaived;
+
+  /// True once the match is over and anyone has signed the APPROVAL table.
+  /// Scoring, time-outs, subs and undo are then locked until a referee
+  /// override unlocks the sheet (which wipes those signatures).
+  bool get isSignedOff =>
+      !isLite &&
+      isMatchComplete && postMatchSlots.any(_signatures.containsKey);
+
+  /// Pre-match signatures can't be redone or removed once play has started;
+  /// a missing one can still be added.
+  bool isSignatureLocked(String slotId) =>
+      !isPostMatchSlot(slotId) &&
+      playHasStarted &&
+      _signatures.containsKey(slotId);
+
+  // ---------------------------------------------------------------------------
+  // Referee override
+  // ---------------------------------------------------------------------------
+
+  /// Referee override: changes [team]'s score in the current set by [delta]
+  /// (+1 or -1 per tap), for example to take off points won with an illegal
+  /// player. A signed-off sheet is unlocked (its approval signatures wiped)
+  /// and a line is added to the remarks.
+  Future<void> adjustScore(Team team, int delta,
+      {required String referee, SignatureInk? ink}) async {
+    if (delta == 0 || needsFirstServe) return;
+    if (scoreOf(team) + delta < 0) return;
+    final before = '${scoreOf(Team.home)}:${scoreOf(Team.away)}';
+    _clearPostMatchSignatures();
+    await _record(MatchEvent(EventType.scoreAdjust, team: team, delta: delta));
+    final sign = delta > 0 ? '+$delta' : '$delta';
+    _addRemark(referee, ink,
+        'set ${_s.currentSet}, ${sheetOf(team).teamName} $sign pt, score '
+        '$before -> ${scoreOf(Team.home)}:${scoreOf(Team.away)} (home:away).');
+    notifyListeners();
+    await _save();
+  }
+
+  /// Referee override: play can start without the pre-match signatures.
+  Future<void> waivePreMatchSignatures(
+      {required String referee, SignatureInk? ink}) async {
+    if (_preMatchWaived) return;
+    _preMatchWaived = true;
+    final missing =
+        requiredPreMatchSlots.where((id) => !_signatures.containsKey(id));
+    _addRemark(referee, ink,
+        'match started without captain signatures (${missing.length} missing).');
+    notifyListeners();
+    await _save();
+  }
+
+  /// Referee override: unlocks a signed-off match so it can be changed. The
+  /// APPROVAL signatures are wiped, since they no longer match the sheet.
+  Future<void> unlockSignedSheet({required String referee, SignatureInk? ink}) async {
+    if (!isSignedOff) return;
+    _clearPostMatchSignatures();
+    _addRemark(referee, ink, 'signed sheet unlocked for a correction; '
+        'approval signatures cleared.');
+    notifyListeners();
+    await _save();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Most valuable players
+  // ---------------------------------------------------------------------------
+
+  /// The MVP of [team], if one has been chosen.
+  int? mvpOf(Team team) => _mvp[team];
+
+  /// Everyone on [team] who was on court at some point: the starters and
+  /// anyone who came on as a substitute.
+  List<Player> playersWhoPlayed(Team team) {
+    final numbers = <int>{
+      ...sheetOf(team).startingLineup,
+      for (final e in _events)
+        if (e.type == EventType.sub && e.team == team && e.playerOn != null)
+          e.playerOn!,
+    };
+    return [
+      for (final p in sheetOf(team).roster)
+        if (numbers.contains(p.number)) p
+    ];
+  }
+
+  /// Records [player] as [team]'s MVP. Only once the match is over, and only
+  /// a player who played. The opposing captain picks it and then signs, so a
+  /// new pick wipes that captain's approval signature.
+  Future<void> setMvp(Team team, int player) async {
+    if (!isMatchComplete) return;
+    if (!playersWhoPlayed(team).any((p) => p.number == player)) return;
+    if (_mvp[team] == player) return;
+    _mvp[team] = player;
+    _signatures.remove(SignatureSlots.approvalCaptain(team.other));
+    notifyListeners();
+    await _save();
+  }
+
+  void _clearPostMatchSignatures() {
+    for (final id in postMatchSlots) {
+      _signatures.remove(id);
+    }
+  }
+
+  void _addRemark(String referee, SignatureInk? ink, String text) {
+    final t = _clock();
+    String two(int n) => n.toString().padLeft(2, '0');
+    _overrides.add(RefereeOverride(
+      'Ref override (${referee.replaceAll('referee', 'ref')}, '
+      '${two(t.hour)}:${two(t.minute)}): $text',
+      ink ?? const [],
+    ));
+  }
+
+  /// Every referee override so far, oldest first. Each goes in the REMARKS
+  /// box after the notes, with the referee's signature beside it.
+  List<RefereeOverride> get overrides => List.unmodifiable(_overrides);
+
   // ---------------------------------------------------------------------------
   // Substitutions
   // ---------------------------------------------------------------------------
 
-  bool canTakeSub(Team team) => subCountOf(team) < 6;
+  bool canTakeSub(Team team) => subCountOf(team) < _rules.subsPerSet;
 
   /// Players on court, in court-position order (I, II, III, IV, V, VI).
   List<Player> getOnCourtPlayers(Team team) =>
@@ -913,6 +1390,7 @@ class MatchEngine extends ChangeNotifier {
   ) async {
     // The engine enforces the rules itself, so a stale or double tap can't
     // record an impossible sub.
+    if (isSignedOff) return;
     if (!canTakeSub(team)) return;
     if (isPositionExhausted(team, playerOffNum)) return;
     if (!_ts(team).onCourt.contains(playerOffNum)) return;
@@ -928,4 +1406,28 @@ class MatchEngine extends ChangeNotifier {
       ),
     );
   }
+}
+
+/// A drawn signature: strokes of [x, y] points, each 0 to 1 across the pad.
+typedef SignatureInk = List<List<List<double>>>;
+
+/// One referee override: the line for the REMARKS box and the signature of
+/// the referee who authorised it (empty if none was taken).
+class RefereeOverride {
+  final String text;
+  final SignatureInk ink;
+  const RefereeOverride(this.text, this.ink);
+
+  Map<String, dynamic> toJson() => {'text': text, 'ink': ink};
+
+  factory RefereeOverride.fromJson(Map<String, dynamic> j) => RefereeOverride(
+        j['text'] as String? ?? '',
+        [
+          for (final stroke in (j['ink'] as List? ?? const []))
+            [
+              for (final p in stroke as List)
+                [for (final n in p as List) (n as num).toDouble()]
+            ]
+        ],
+      );
 }

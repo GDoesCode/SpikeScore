@@ -6,6 +6,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 // Adjust these paths if your test folder isn't next to lib/.
 import 'package:spikescore/demo_data.dart';
 import 'package:spikescore/match_engine.dart';
+import 'package:spikescore/scoresheet/scoresheet_format.dart';
+import 'package:spikescore/match_rules.dart';
 import 'package:spikescore/scoresheet/scoresheet_data.dart';
 import 'package:spikescore/scoresheet/scoresheet_pdf.dart';
 import 'package:spikescore/scoresheet/scoresheet_publisher.dart';
@@ -40,7 +42,7 @@ void main() {
     test('only the 3-set format is supported', () async {
       final e = await newEngine();
       expect(ScoresheetData.isSupported(e), isTrue);
-      await e.setMatchMode(MatchMode.nationalLeague5Set);
+      await e.setScoresheetFormat(ScoresheetFormat.fivb);
       expect(ScoresheetData.isSupported(e), isFalse);
     });
 
@@ -137,6 +139,100 @@ void main() {
       expect(set3.firstServe, Team.home);
     });
 
+    test('the rules decide when a set is complete on the sheet', () async {
+      final e = await newEngine();
+      await e.setRules(const MatchRules(pointsPerSet: 21));
+      await playSet(e, winner: Team.home, loserPoints: 15);
+
+      final set1 = ScoresheetData.fromEngine(e).sets.single;
+      expect(set1.complete, isTrue);
+      expect(set1.score[Team.home], 21);
+      expect(set1.winner, Team.home);
+    });
+
+    test('a normal set without win by 2 is complete at the target', () async {
+      final e = await newEngine();
+      await e.setRules(const MatchRules(pointsPerSet: 15, winByTwo: false));
+      await e.chooseFirstServe(Team.home);
+      for (var i = 0; i < 14; i++) {
+        await e.scorePoint(Team.away);
+        await e.scorePoint(Team.home);
+      }
+      await e.scorePoint(Team.home); // 15:14
+
+      final set1 = ScoresheetData.fromEngine(e).sets.single;
+      expect(set1.complete, isTrue);
+      expect(set1.winner, Team.home);
+    });
+
+    test('a tie-break without win by 2 is complete at the target', () async {
+      final e = await newEngine();
+      await e.setRules(const MatchRules(
+        pointsPerSet: 15,
+        decidingSetPoints: 11,
+        winByTwo: false,
+      ));
+      await playSet(e, winner: Team.home);
+      await e.startNewSet();
+      await playSet(e, winner: Team.away);
+      await e.startNewSet();
+      await e.chooseSides(Team.home);
+      await e.chooseFirstServe(Team.home);
+      for (var i = 0; i < 10; i++) {
+        await e.scorePoint(Team.away);
+        await e.scorePoint(Team.home);
+      }
+      await e.scorePoint(Team.home); // 11:10
+
+      final data = ScoresheetData.fromEngine(e);
+      expect(data.sets[2].complete, isTrue);
+      expect(data.sets[2].winner, Team.home);
+      expect(data.matchComplete, isTrue);
+    });
+
+    test('the team receiving first skips box 1 of service order I', () async {
+      final e = await newEngine();
+      await e.chooseFirstServe(Team.home); // so away receives first
+      for (var i = 0; i < 6; i++) {
+        await e.scorePoint(Team.away); // side-out to away
+        await e.scorePoint(Team.home); // and back to home
+      }
+
+      final set1 = ScoresheetData.fromEngine(e).sets.single;
+      expect(set1.receivesFirst(Team.away), isTrue);
+      expect(set1.receivesFirst(Team.home), isFalse);
+
+      // Home served first: I to VI, then I again, which is its 2nd box.
+      final home = set1.rounds[Team.home]!;
+      expect(home.map((r) => r.position), [1, 2, 3, 4, 5, 6, 1]);
+      expect(home.map((r) => r.cell), [0, 0, 0, 0, 0, 0, 1]);
+
+      // Away received first: II to VI, then I. Box 1 of I is crossed out, so
+      // that player's first real service is written in box 2.
+      final away = set1.rounds[Team.away]!;
+      expect(away.map((r) => r.position), [2, 3, 4, 5, 6, 1]);
+      expect(away.map((r) => r.cell), [0, 0, 0, 0, 0, 1]);
+    });
+
+    test('nobody receives first until the first serve is chosen', () async {
+      final e = await newEngine();
+      final set1 = ScoresheetData.fromEngine(e).sets.single;
+      expect(set1.receivesFirst(Team.home), isFalse);
+      expect(set1.receivesFirst(Team.away), isFalse);
+    });
+
+    test('in set 2 the other team is the one receiving first', () async {
+      final e = await newEngine();
+      await e.chooseFirstServe(Team.home);
+      await playSet(e, winner: Team.home);
+      await e.startNewSet();
+
+      final data = ScoresheetData.fromEngine(e);
+      expect(data.sets[0].receivesFirst(Team.away), isTrue);
+      expect(data.sets[1].receivesFirst(Team.home), isTrue);
+      expect(data.sets[1].receivesFirst(Team.away), isFalse);
+    });
+
     test('deciding set: change of sides at 8 splits the rounds', () async {
       final e = await newEngine();
       await playSet(e, winner: Team.home);
@@ -167,6 +263,12 @@ void main() {
       // Home's second round was still going at the change, so it belongs to
       // the second half of the set.
       expect([home[1].position, home[1].endOwn, home[1].afterChange], [2, 15, true]);
+      // Server II hadn't served before the change, so their first round is
+      // their box 1 in the new block.
+      expect(home[0].cell, 0);
+      expect(home[1].cell, 0);
+      expect(set3.boxesUsedBefore(Team.home, 1), 1);
+      expect(set3.boxesUsedBefore(Team.home, 2), 0);
 
       final away = set3.rounds[Team.away]!;
       expect(away.length, 1);
@@ -174,6 +276,83 @@ void main() {
 
       expect(data.setsWon[Team.home], 2);
       expect(data.matchComplete, isTrue);
+    });
+
+    test('deciding set: the team on the right keeps counting boxes after the '
+        'change, so a repeat server never lands on an earlier score', () async {
+      final e = await newEngine();
+      await playSet(e, winner: Team.home);
+      await e.startNewSet();
+      await playSet(e, winner: Team.away);
+      await e.startNewSet();
+
+      // Set 3: home starts on the left, away on the right and serving. Every
+      // rally is a side-out, so away rotates through all six servers twice.
+      await e.chooseSides(Team.home);
+      await e.chooseFirstServe(Team.away);
+      for (var i = 0; i < 13; i++) {
+        await e.scorePoint(Team.home);
+        await e.scorePoint(Team.away);
+      }
+
+      final set3 = ScoresheetData.fromEngine(e).sets[2];
+      expect(set3.leftAtStart, Team.home);
+      expect(set3.change, isNotNull);
+      final teamA = e.startingLeft[1] ?? Team.home;
+      expect(set3.splitsAtChange(Team.home, teamA), isTrue);
+      expect(set3.splitsAtChange(Team.away, teamA), isFalse);
+
+      // Away's server I served three times: ending on 0, 6 and 12. The last
+      // came after the change of ends but away is still in the same block,
+      // so it goes in box 3, not back in box 1 on top of the 0.
+      final away = set3.rounds[Team.away]!;
+      final serverI = away.where((r) => r.position == 1).toList();
+      expect(serverI.map((r) => r.endOwn), [0, 6, 12]);
+      expect(serverI.map((r) => r.afterChange), [false, false, true]);
+      expect(serverI.map((r) => r.cell), [0, 1, 2]);
+
+      // No two of away's rounds share a box.
+      final boxes = away.map((r) => '${r.position}:${r.cell}').toList();
+      expect(boxes.toSet().length, boxes.length);
+
+      // Home moves to the third block at the change, and the first server
+      // there is III, not I. Its count still carries on from the first half:
+      // the boxes I and II already used are crossed out in the new block, so
+      // when service comes round to them again it goes in their 3rd box
+      // (I's 1st box was crossed out because home received first).
+      final home = set3.rounds[Team.home]!;
+      expect(home.firstWhere((r) => r.afterChange).position, 3);
+      expect(set3.boxesUsedBefore(Team.home, 1), 2);
+      expect(set3.boxesUsedBefore(Team.home, 2), 2);
+      expect(set3.boxesUsedBefore(Team.home, 3), 1);
+      final afterI = home.firstWhere((r) => r.afterChange && r.position == 1);
+      final afterII = home.firstWhere((r) => r.afterChange && r.position == 2);
+      expect([afterI.endOwn, afterI.cell], [12, 2]);
+      expect([afterII.endOwn, afterII.cell], [13, 2]);
+
+      // No round is written in a box crossed out in the new block, and no two
+      // of home's rounds share a box.
+      for (final r in home.where((r) => r.afterChange)) {
+        expect(r.cell, greaterThanOrEqualTo(set3.boxesUsedBefore(Team.home, r.position)));
+      }
+      final homeBoxes = home.map((r) => '${r.position}:${r.cell}').toList();
+      expect(homeBoxes.toSet().length, homeBoxes.length);
+    });
+
+    test('sets 1 and 2: a server serving many times gets a new box each time',
+        () async {
+      final e = await newEngine();
+      await e.chooseFirstServe(Team.home);
+      for (var i = 0; i < 24; i++) {
+        await e.scorePoint(Team.away);
+        await e.scorePoint(Team.home);
+      }
+      final set1 = ScoresheetData.fromEngine(e).sets.single;
+      for (final team in Team.values) {
+        final boxes =
+            set1.rounds[team]!.map((r) => '${r.position}:${r.cell}').toList();
+        expect(boxes.toSet().length, boxes.length);
+      }
     });
 
     test('sets 1 and 2 never report a change of sides', () async {
