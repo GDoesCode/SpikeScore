@@ -447,6 +447,7 @@ scoresheets/
 .idea/
 .vscode/
 
+Spikescore.txt
 
 # Data not to be uploaded to git
 /app/assets/info/
