@@ -83,6 +83,28 @@ class DemoTeam {
   final TeamSheet sheet;
   final List<Official> officials;
   const DemoTeam(this.id, this.sheet, this.officials);
+
+  String get name => sheet.teamName;
+
+  /// Reads one team in the demo_data.json shape. Throws a [FormatException]
+  /// with a plain-English message if it can't be used (fewer than six
+  /// players, a shirt number used twice, and so on).
+  factory DemoTeam.fromJson(Map<String, dynamic> j) => DemoData._team(j);
+
+  /// The same shape [DemoTeam.fromJson] reads, so a team can be saved on the
+  /// phone and read back.
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': sheet.teamName,
+        'players': [
+          for (final p in sheet.roster)
+            {'number': p.number, 'name': p.name, 'position': p.position},
+        ],
+        'startingLineup': sheet.startingLineup,
+        'officials': [
+          for (final o in officials) {'role': o.role, 'name': o.name},
+        ],
+      };
 }
 
 /// The contents of assets/demo/demo_data.json: a library of teams, and which
@@ -132,9 +154,9 @@ class DemoData {
   }
 
   static DemoTeam _team(Map<String, dynamic> j) {
-    final id = (j['id'] ?? j['name'] ?? '').toString();
-    final name = (j['name'] ?? id).toString();
-    if (id.isEmpty) {
+    final id = (j['id'] ?? j['name'] ?? '').toString().trim();
+    final name = (j['name'] ?? id).toString().trim();
+    if (id.isEmpty || name.isEmpty) {
       throw const FormatException('every team needs an "id" and a "name"');
     }
 
@@ -143,8 +165,8 @@ class DemoData {
     for (final raw in (j['players'] as List? ?? const [])) {
       final p = raw as Map<String, dynamic>;
       final number = p['number'];
-      if (number is! num) {
-        throw FormatException('$name: every player needs a "number"');
+      if (number is! num || number < 0 || number > 99) {
+        throw FormatException('$name: every player needs a shirt number from 0 to 99');
       }
       if (!seen.add(number.toInt())) {
         throw FormatException('$name: shirt number ${number.toInt()} is used twice');
