@@ -448,3 +448,5 @@ scoresheets/
 .vscode/
 
 Spikescore.txt
+# League data from VolleyZone / Sportlomo (real players, keep off GitHub)
+app/assets/info/

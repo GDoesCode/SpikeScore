@@ -256,6 +256,11 @@ class MatchEngine extends ChangeNotifier {
   /// the match so they survive a reset or a change of teams.
   static const String _settingsKey = 'spikescore_settings_v1';
 
+  /// Where teams added, imported or edited in the app are kept (see
+  /// [saveTeam]). While it is there it is used instead of the teams in
+  /// assets/demo/demo_data.json.
+  static const String _savedTeamsKey = 'spikescore_teams_v1';
+
   SharedPreferences? _prefs;
   MatchMode _matchMode = MatchMode.localLeague3Set;
   ScoresheetFormat _sheetFormat = ScoresheetFormat.bva;
@@ -298,9 +303,19 @@ class MatchEngine extends ChangeNotifier {
   /// Coaches and other team officials for the sheet (from the demo data file).
   Map<Team, List<Official>> officials = {Team.home: [], Team.away: []};
 
-  /// Every team in the demo data file (empty if there isn't one), for the Team
-  /// sheets screen.
+  /// Every team the app knows: from the demo data file, or the teams saved
+  /// on the phone once one is added, imported or edited (empty if neither
+  /// exists yet), for the Team sheets screen.
   List<DemoTeam> teamLibrary = const [];
+
+  /// Which team in [teamLibrary] is playing at home / away (null while the
+  /// built-in teams are in use).
+  String? homeTeamId;
+  String? awayTeamId;
+
+  /// True when the teams come from the phone (added, imported or edited in
+  /// the app) rather than from the demo data file.
+  bool teamsEditedInApp = false;
 
   /// Set when the demo data file exists but couldn't be used. The screen shows
   /// it so a typo in the file isn't silently ignored.
@@ -337,6 +352,7 @@ class MatchEngine extends ChangeNotifier {
     _s = _replay();
     if (prefs != null) {
       _restoreSettings(prefs);
+      if (!isLite && homeTeam == null && awayTeam == null) _restoreTeams(prefs);
       _s = _replay();
       _restore(prefs);
     } else {
@@ -406,6 +422,199 @@ class MatchEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---------------------------------------------------------------------------
+  // Teams added, imported or edited in the app
+  // ---------------------------------------------------------------------------
+
+  /// True if [teamId]'s sheet can be changed now. The two teams playing are
+  /// locked once the match has started (the captains confirm their sheets);
+  /// any other team can be changed at any time. Lite has no team sheets.
+  bool canEditTeam(String? teamId) =>
+      !isLite &&
+      (!matchStarted || (teamId != homeTeamId && teamId != awayTeamId));
+
+  /// True if the teams playing can be swapped for others now.
+  bool get canChooseTeams => !isLite && !matchStarted;
+
+  DemoTeam? teamById(String? id) {
+    for (final t in teamLibrary) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
+
+  /// Makes sure the two teams on the sheet are in [teamLibrary], so they can
+  /// be edited even when the built-in teams are in use.
+  void ensureTeamLibrary() {
+    if (isLite) return;
+    if (homeTeamId != null && awayTeamId != null) return;
+    final lib = [...teamLibrary];
+    String add(TeamSheet sheet, Team side) {
+      final team = DemoTeam(uniqueTeamId(sheet.teamName, lib), sheet, officials[side] ?? const []);
+      lib.add(team);
+      return team.id;
+    }
+    homeTeamId ??= add(homeTeamSheet, Team.home);
+    awayTeamId ??= add(awayTeamSheet, Team.away);
+    teamLibrary = lib;
+  }
+
+  /// A short id made from [name] that no team in [library] uses yet.
+  static String uniqueTeamId(String name, Iterable<DemoTeam> library) {
+    var base = name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-');
+    base = base.replaceAll(RegExp(r'^-+|-+$'), '');
+    if (base.isEmpty) base = 'team';
+    final used = {for (final t in library) t.id};
+    var id = base;
+    for (var n = 2; used.contains(id); n++) {
+      id = '$base-$n';
+    }
+    return id;
+  }
+
+  /// Adds [team], or replaces the team with id [replacing] (or the same id).
+  /// If it is one of the teams playing, the sheet changes straight away.
+  /// Returns false (and changes nothing) if the team is locked.
+  Future<bool> saveTeam(DemoTeam team, {String? replacing}) async {
+    ensureTeamLibrary();
+    final oldId = replacing ?? team.id;
+    if (teamById(oldId) != null && !canEditTeam(oldId)) return false;
+    if (team.id != oldId && teamById(team.id) != null) return false;
+    if (!team.ready && (oldId == homeTeamId || oldId == awayTeamId)) return false;
+    final lib = [...teamLibrary];
+    final i = lib.indexWhere((t) => t.id == oldId);
+    if (i >= 0) {
+      lib[i] = team;
+    } else {
+      lib.add(team);
+    }
+    teamLibrary = lib;
+    if (homeTeamId == oldId) homeTeamId = team.id;
+    if (awayTeamId == oldId) awayTeamId = team.id;
+    await _teamsChanged();
+    return true;
+  }
+
+  /// Adds the [teams] read from a file, replacing any team with the same id.
+  /// A team that is playing in a match already started is left as it is, and
+  /// so is a playing team whose new sheet isn't [DemoTeam.ready].
+  /// Returns the number of teams added or replaced.
+  Future<int> importTeams(List<DemoTeam> teams) async {
+    ensureTeamLibrary();
+    final lib = [...teamLibrary];
+    var count = 0;
+    for (final team in teams) {
+      final i = lib.indexWhere((t) => t.id == team.id);
+      if (i >= 0 && !canEditTeam(team.id)) continue;
+      final playing = team.id == homeTeamId || team.id == awayTeamId;
+      if (playing && !team.ready) continue;
+      if (i >= 0) {
+        lib[i] = team;
+      } else {
+        lib.add(team);
+      }
+      count++;
+    }
+    teamLibrary = lib;
+    if (count > 0) await _teamsChanged();
+    return count;
+  }
+
+  /// Removes a team that isn't playing in this match.
+  Future<bool> deleteTeam(String id) async {
+    if (id == homeTeamId || id == awayTeamId || teamById(id) == null) return false;
+    teamLibrary = [for (final t in teamLibrary) if (t.id != id) t];
+    await _teamsChanged();
+    return true;
+  }
+
+  /// Picks the two teams playing. Only before the match starts.
+  Future<bool> chooseTeams(String homeId, String awayId) async {
+    if (!canChooseTeams || homeId == awayId) return false;
+    if (teamById(homeId)?.ready != true || teamById(awayId)?.ready != true) return false;
+    homeTeamId = homeId;
+    awayTeamId = awayId;
+    await _teamsChanged();
+    return true;
+  }
+
+  /// Forgets every team added, imported or edited in the app and goes back
+  /// to the demo data file (or the built-in teams). Only before the match.
+  Future<bool> forgetTeamChanges() async {
+    if (!canChooseTeams) return false;
+    final prefs = _prefs ??= await SharedPreferences.getInstance();
+    await prefs.remove(_savedTeamsKey);
+    teamsEditedInApp = false;
+    teamLibrary = const [];
+    homeTeamId = awayTeamId = null;
+    officials = {Team.home: [], Team.away: []};
+    matchInfo = const MatchInfo();
+    _initDefaultTeams();
+    await _loadDemoData();
+    _s = _replay();
+    notifyListeners();
+    await _save();
+    return true;
+  }
+
+  /// Puts the chosen teams on the sheet, then saves the library.
+  Future<void> _teamsChanged() async {
+    teamsEditedInApp = true;
+    final home = teamById(homeTeamId);
+    final away = teamById(awayTeamId);
+    if (home != null && away != null && !matchStarted) {
+      homeTeamSheet = home.sheet;
+      awayTeamSheet = away.sheet;
+      officials = {Team.home: home.officials, Team.away: away.officials};
+      _s = _replay();
+    }
+    notifyListeners();
+    final prefs = _prefs ??= await SharedPreferences.getInstance();
+    await prefs.setString(
+      _savedTeamsKey,
+      jsonEncode({
+        'home': homeTeamId,
+        'away': awayTeamId,
+        'teams': [for (final t in teamLibrary) t.toJson()],
+      }),
+    );
+    await _save();
+  }
+
+  /// Reads the teams saved on the phone, if any. They replace the demo data
+  /// file's teams (the match details from the file stay).
+  void _restoreTeams(SharedPreferences prefs) {
+    final raw = prefs.getString(_savedTeamsKey);
+    if (raw == null) return;
+    try {
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final teams = [
+        for (final t in data['teams'] as List)
+          DemoTeam.fromJson(t as Map<String, dynamic>, strict: false),
+      ];
+      DemoTeam? find(Object? id) {
+        for (final t in teams) {
+          if (t.id == id) return t;
+        }
+        return null;
+      }
+
+      final home = find(data['home']);
+      final away = find(data['away']);
+      if (home == null || away == null || identical(home, away)) return;
+      if (!home.ready || !away.ready) return;
+      teamLibrary = teams;
+      homeTeamId = home.id;
+      awayTeamId = away.id;
+      homeTeamSheet = home.sheet;
+      awayTeamSheet = away.sheet;
+      officials = {Team.home: home.officials, Team.away: away.officials};
+      teamsEditedInApp = true;
+    } catch (e) {
+      debugPrint('SpikeScore: could not read the saved teams: $e');
+    }
+  }
+
   Future<void> _loadAsync() async {
     final prefs = await SharedPreferences.getInstance();
     _prefs = prefs;
@@ -415,7 +624,13 @@ class MatchEngine extends ChangeNotifier {
     }
     // The teams must be in place before the saved match is replayed on them.
     // Lite has no team data, so it never reads the demo file.
-    if (!isLite) await _loadDemoData();
+    if (!isLite) {
+      await _loadDemoData();
+      if (_events.isEmpty) {
+        _restoreTeams(prefs);
+        _s = _replay();
+      }
+    }
     // If the scorer already tapped before loading finished, keep what they
     // did rather than overwriting it with older saved data.
     if (_events.isEmpty) {
@@ -442,6 +657,8 @@ class MatchEngine extends ChangeNotifier {
       awayTeamSheet = data.away.sheet;
       matchInfo = data.info;
       teamLibrary = data.teams;
+      homeTeamId = data.home.id;
+      awayTeamId = data.away.id;
       officials = {Team.home: data.home.officials, Team.away: data.away.officials};
       _s = _replay();
       demoDataError = null;
