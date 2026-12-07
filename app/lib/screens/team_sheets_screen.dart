@@ -28,7 +28,8 @@ class TeamSheetsScreen extends StatelessWidget {
     if (!context.mounted) return;
     final picked = await showDialog<(String, String)>(
       context: context,
-      builder: (c) => _ChooseTeamsDialog(teams: engine.teamLibrary, home: home!, away: away!),
+      builder: (c) => _ChooseTeamsDialog(
+          teams: [for (final t in engine.teamLibrary) if (t.ready) t], home: home!, away: away!),
     );
     if (picked != null) await engine.chooseTeams(picked.$1, picked.$2);
   }
@@ -151,6 +152,10 @@ class TeamSheetsScreen extends StatelessWidget {
               _TeamCard(
                 sheet: t.sheet,
                 officials: t.officials,
+                note: [
+                  if (!t.ready) 'not ready: needs 6 numbered players',
+                  if (t.squad.isNotEmpty) '${t.squad.length} without numbers',
+                ].join(' · '),
                 onEdit: () => _open(context, TeamEditorScreen(team: t)),
                 onDelete: () => _delete(context, engine, t),
               ),
@@ -278,7 +283,10 @@ class _TeamCard extends StatelessWidget {
     this.startOpen = false,
     this.onEdit,
     this.onDelete,
+    this.note = '',
   });
+
+  final String note;
 
   final VoidCallback? onEdit;
   final VoidCallback? onDelete;
@@ -333,7 +341,7 @@ class _TeamCard extends StatelessWidget {
             ],
           ),
           subtitle: Text(
-            '${sheet.roster.length} players',
+            '${sheet.roster.length} players${note.isEmpty ? '' : ' · $note'}',
             style: const TextStyle(color: Colors.white54, fontSize: 12),
           ),
           childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),

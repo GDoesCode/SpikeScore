@@ -79,7 +79,10 @@ class _TeamImportScreenState extends State<TeamImportScreen> {
             'Paste a CSV with one row per player. The first row names the columns: '
             'a team (team_id or team), shirt number and player name are needed; '
             'position, is_libero and starting_position (1 to 6) are optional. '
-            'A team with the same id as one already here replaces it.',
+            'A team with the same id as one already here replaces it.\n\n'
+            'VolleyZone roster: open the export in Excel, select all of the '
+            'PlayersOfficials sheet, copy, and paste here. Players without a shirt '
+            'number are kept off the sheet until you give them one.',
             style: TextStyle(color: Colors.white70, fontSize: 13),
           ),
           const SizedBox(height: 6),

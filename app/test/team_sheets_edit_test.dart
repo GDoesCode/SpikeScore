@@ -78,11 +78,44 @@ void main() {
 
     test('explains what it skipped', () {
       final r = TeamCsv.read('team,number,name\nA,,Nobody\nA,1,One\nA,1,Again\n');
-      expect(r.teams, isEmpty);
-      expect(r.problems.first, contains('Nobody has no shirt number'));
-      expect(r.problems.last, contains('used twice'));
+      final a = r.teams.single;
+      expect(a.ready, isFalse);
+      expect(a.squad, ['Nobody']);
+      expect(r.problems.first, contains('Again was left out'));
+      expect(r.problems.last, contains('only 1 players have shirt numbers'));
       expect(TeamCsv.read('team,name\nA,B').problems.single, contains('No shirt number'));
       expect(TeamCsv.read('').problems.single, contains('empty'));
+    });
+
+    test("reads VolleyZone's roster export pasted from Excel", () {
+      // Made-up people in the PlayersOfficials sheet's columns.
+      const head = 'Volleyball England ID\tFirst Name\tLast Name\tGender\tMembership Type\t'
+          'Team Role\tPosition\tJersey Number\tPanel ID\tClub Type\tClub Name\tPanel\tTeam\tAge Grade';
+      String row(String first, String role, String pos, String no, {String club = 'Testville VC ', String team = "Men's 1", String panel = '111'}) =>
+          'VE1\t$first\tTest\tMale\tAdult Player\t$role\t$pos\t$no\t$panel\tClub\t$club\tTV M1\t$team\tAdult Open';
+      final csv = [
+        head,
+        row('Cap', 'Player', 'Captain, Libero', '1'),
+        for (var n = 2; n <= 7; n++) row('P$n', 'Player', n == 2 ? 'Outside' : '', '$n'),
+        row('Late', 'Player', '', ''),
+        row('Coachy', 'Team Official', 'Coach', '0'),
+        row('Sec', 'Team Official', 'Team Secretary', '0'),
+        row('Solo', 'Player', '', '', team: 'Women', panel: '222'),
+      ].join('\r\n');
+      final r = TeamCsv.read(csv);
+      final men = r.teams.first;
+      expect(men.id, '111');
+      expect(men.name, "Testville VC Men's 1", reason: 'club + team, as in the fixtures');
+      expect(men.ready, isTrue);
+      expect(men.sheet.roster, hasLength(7));
+      expect(men.sheet.roster.first.position, 'Libero');
+      expect(men.sheet.roster[1].position, 'Outside Hitter');
+      expect(men.sheet.startingLineup, [2, 3, 4, 5, 6, 7]);
+      expect(men.squad, ['Late Test']);
+      expect(men.officials.map((o) => '${o.role} ${o.name}'), ['C Coachy Test']);
+      final women = r.teams.last;
+      expect(women.ready, isFalse);
+      expect(women.squad, ['Solo Test']);
     });
   });
 
@@ -141,6 +174,15 @@ void main() {
       expect(await e.forgetTeamChanges(), isTrue);
       expect(e.teamsEditedInApp, isFalse);
       expect((await engine()).homeTeamSheet.teamName, isNot('Team x'));
+    });
+
+    test('a team without enough shirt numbers can be kept but not played', () async {
+      final e = await engine();
+      final r = TeamCsv.read('team,number,name\nX,1,One\nX,,Two\n');
+      expect(await e.importTeams(r.teams), 1);
+      expect(await e.chooseTeams('x', e.awayTeamId!), isFalse);
+      final again = await engine();
+      expect(again.teamById('x')?.squad, ['Two']);
     });
 
     test('Lite has no team sheets to edit', () async {

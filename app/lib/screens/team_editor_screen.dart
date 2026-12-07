@@ -73,6 +73,9 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
       for (var i = 0; i < 6 && i < team.sheet.startingLineup.length; i++) {
         _lineup[i] = team.sheet.startingLineup[i];
       }
+      for (final name in team.squad) {
+        _players.add(_PlayerRow(name: name));
+      }
       for (final o in team.officials) {
         _officials.add(_OfficialRow(role: o.role, name: o.name));
       }
@@ -97,26 +100,31 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
     final name = _name.text.trim();
     if (name.isEmpty) return (null, 'Give the team a name.');
 
-    final rows = [
+    // A player with a name but no number stays in the squad, off the sheet.
+    final rows = [for (final p in _players) if (p.shirt != null) p];
+    final squad = [
       for (final p in _players)
-        if (p.number.text.trim().isNotEmpty || p.name.text.trim().isNotEmpty) p,
+        if (p.shirt == null && p.name.text.trim().isNotEmpty) p.name.text.trim(),
     ];
-    for (final p in rows) {
-      final n = p.shirt;
-      if (n == null || n < 0 || n > 99) {
-        final who = p.name.text.trim().isEmpty ? 'Every player' : p.name.text.trim();
-        return (null, '$who needs a shirt number from 0 to 99.');
-      }
-    }
 
     final numbers = {for (final p in rows) p.shirt!};
     final starters = [for (final n in _lineup) if (n != null && numbers.contains(n)) n];
     final liberos = {for (final p in rows) if (p.isLibero) p.shirt!};
-    if (starters.length != 6 || starters.toSet().length != 6) {
-      return (null, 'Pick six different starters (I to VI).');
-    }
-    if (starters.any(liberos.contains)) {
-      return (null, 'A libero can\'t be in the starting line-up.');
+    final playing = widget.team != null &&
+        (widget.team!.id == engine.homeTeamId || widget.team!.id == engine.awayTeamId);
+    // A team without six numbered players can be saved to finish later,
+    // unless it is playing in this match.
+    final unfinished = rows.length < 6 && !playing;
+    if (!unfinished) {
+      if (rows.length < 6) {
+        return (null, 'A team playing this match needs at least 6 players with shirt numbers.');
+      }
+      if (starters.length != 6 || starters.toSet().length != 6) {
+        return (null, 'Pick six different starters (I to VI).');
+      }
+      if (starters.any(liberos.contains)) {
+        return (null, 'A libero can\'t be in the starting line-up.');
+      }
     }
 
     final id = widget.team?.id ?? MatchEngine.uniqueTeamId(name, engine.teamLibrary);
@@ -128,12 +136,13 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
           for (final p in rows)
             {'number': p.shirt, 'name': p.name.text.trim(), 'position': p.position},
         ],
-        'startingLineup': starters,
+        'startingLineup': unfinished ? <int>[] : starters,
+        'squad': squad,
         'officials': [
           for (final o in _officials)
             if (o.name.text.trim().isNotEmpty) {'role': o.role, 'name': o.name.text.trim()},
         ],
-      });
+      }, strict: false);
       return (team, null);
     } on FormatException catch (e) {
       return (null, '${e.message}.');
@@ -155,6 +164,9 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
       return;
     }
     final notes = <String>[
+      if (!team.ready) 'It needs 6 players with shirt numbers before it can play.',
+      if (team.squad.isNotEmpty)
+        '${team.squad.length} without a shirt number stay off the sheet.',
       if (team.sheet.roster.length > 14) 'The sheet has room for 14 players, so check who plays.',
     ];
     messenger.showSnackBar(SnackBar(
@@ -247,7 +259,8 @@ class _TeamEditorScreenState extends State<TeamEditorScreen> {
             const _Heading('Players'),
             const Text(
               'Shirt numbers must be different. The sheet has room for 14 players, '
-              'including up to 2 liberos.',
+              'including up to 2 liberos. A player with no number stays in the squad '
+              'but is not on the sheet.',
               style: TextStyle(color: Colors.white38, fontSize: 12),
             ),
             const SizedBox(height: 8),

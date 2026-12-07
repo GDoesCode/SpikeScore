@@ -480,6 +480,7 @@ class MatchEngine extends ChangeNotifier {
     final oldId = replacing ?? team.id;
     if (teamById(oldId) != null && !canEditTeam(oldId)) return false;
     if (team.id != oldId && teamById(team.id) != null) return false;
+    if (!team.ready && (oldId == homeTeamId || oldId == awayTeamId)) return false;
     final lib = [...teamLibrary];
     final i = lib.indexWhere((t) => t.id == oldId);
     if (i >= 0) {
@@ -495,7 +496,8 @@ class MatchEngine extends ChangeNotifier {
   }
 
   /// Adds the [teams] read from a file, replacing any team with the same id.
-  /// A team that is playing in a match already started is left as it is.
+  /// A team that is playing in a match already started is left as it is, and
+  /// so is a playing team whose new sheet isn't [DemoTeam.ready].
   /// Returns the number of teams added or replaced.
   Future<int> importTeams(List<DemoTeam> teams) async {
     ensureTeamLibrary();
@@ -504,6 +506,8 @@ class MatchEngine extends ChangeNotifier {
     for (final team in teams) {
       final i = lib.indexWhere((t) => t.id == team.id);
       if (i >= 0 && !canEditTeam(team.id)) continue;
+      final playing = team.id == homeTeamId || team.id == awayTeamId;
+      if (playing && !team.ready) continue;
       if (i >= 0) {
         lib[i] = team;
       } else {
@@ -527,7 +531,7 @@ class MatchEngine extends ChangeNotifier {
   /// Picks the two teams playing. Only before the match starts.
   Future<bool> chooseTeams(String homeId, String awayId) async {
     if (!canChooseTeams || homeId == awayId) return false;
-    if (teamById(homeId) == null || teamById(awayId) == null) return false;
+    if (teamById(homeId)?.ready != true || teamById(awayId)?.ready != true) return false;
     homeTeamId = homeId;
     awayTeamId = awayId;
     await _teamsChanged();
@@ -585,7 +589,8 @@ class MatchEngine extends ChangeNotifier {
     try {
       final data = jsonDecode(raw) as Map<String, dynamic>;
       final teams = [
-        for (final t in data['teams'] as List) DemoTeam.fromJson(t as Map<String, dynamic>),
+        for (final t in data['teams'] as List)
+          DemoTeam.fromJson(t as Map<String, dynamic>, strict: false),
       ];
       DemoTeam? find(Object? id) {
         for (final t in teams) {
@@ -597,6 +602,7 @@ class MatchEngine extends ChangeNotifier {
       final home = find(data['home']);
       final away = find(data['away']);
       if (home == null || away == null || identical(home, away)) return;
+      if (!home.ready || !away.ready) return;
       teamLibrary = teams;
       homeTeamId = home.id;
       awayTeamId = away.id;

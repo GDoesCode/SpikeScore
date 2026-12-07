@@ -82,14 +82,26 @@ class DemoTeam {
   final String id;
   final TeamSheet sheet;
   final List<Official> officials;
-  const DemoTeam(this.id, this.sheet, this.officials);
+  const DemoTeam(this.id, this.sheet, this.officials, {this.squad = const []});
+
+  /// Players in the league squad who have no shirt number yet, so they are
+  /// not on the team sheet. Give one a number in the team editor to add them.
+  final List<String> squad;
 
   String get name => sheet.teamName;
 
+  /// True if the team can play: at least six players with numbers and six
+  /// starters. A team imported without enough shirt numbers isn't, until it
+  /// is finished in the team editor.
+  bool get ready =>
+      sheet.roster.length >= 6 && sheet.startingLineup.length == 6;
+
   /// Reads one team in the demo_data.json shape. Throws a [FormatException]
   /// with a plain-English message if it can't be used (fewer than six
-  /// players, a shirt number used twice, and so on).
-  factory DemoTeam.fromJson(Map<String, dynamic> j) => DemoData._team(j);
+  /// players, a shirt number used twice, and so on). With [strict] false a
+  /// team that isn't [ready] is allowed (it can be finished in the editor).
+  factory DemoTeam.fromJson(Map<String, dynamic> j, {bool strict = true}) =>
+      DemoData._team(j, strict: strict);
 
   /// The same shape [DemoTeam.fromJson] reads, so a team can be saved on the
   /// phone and read back.
@@ -104,6 +116,7 @@ class DemoTeam {
         'officials': [
           for (final o in officials) {'role': o.role, 'name': o.name},
         ],
+        if (squad.isNotEmpty) 'squad': squad,
       };
 }
 
@@ -153,7 +166,7 @@ class DemoData {
     return DemoData(MatchInfo.fromJson(match), home, away, teams);
   }
 
-  static DemoTeam _team(Map<String, dynamic> j) {
+  static DemoTeam _team(Map<String, dynamic> j, {bool strict = true}) {
     final id = (j['id'] ?? j['name'] ?? '').toString().trim();
     final name = (j['name'] ?? id).toString().trim();
     if (id.isEmpty || name.isEmpty) {
@@ -177,7 +190,7 @@ class DemoData {
         position: (p['position'] ?? 'Player').toString(),
       ));
     }
-    if (players.length < 6) {
+    if (strict && players.length < 6) {
       throw FormatException('$name needs at least 6 players');
     }
 
@@ -197,7 +210,7 @@ class DemoData {
           .map((p) => p.number)
           .toList();
     }
-    if (lineup.length < 6) {
+    if (strict && lineup.length < 6) {
       throw FormatException('$name needs six players who are not liberos');
     }
 
@@ -213,6 +226,10 @@ class DemoData {
       id,
       TeamSheet(teamName: name, roster: players, startingLineup: lineup),
       officials,
+      squad: [
+        for (final n in (j['squad'] as List? ?? const []))
+          if (n.toString().trim().isNotEmpty) n.toString().trim(),
+      ],
     );
   }
 }
