@@ -446,3 +446,7 @@ scoresheets/
 # Rider / VS Code
 .idea/
 .vscode/
+
+
+# Data not to be uploaded to git
+/app/assets/info/
